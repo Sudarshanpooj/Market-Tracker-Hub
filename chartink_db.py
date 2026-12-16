@@ -155,41 +155,90 @@ def init_chartink_table():
 # ---------------------------------------------------------------------------
 
 def _fetch_one_fundamental(symbol: str) -> tuple:
-    """Fetch trailing PE and market cap for one NSE symbol from yfinance."""
-    try:
-        import yfinance as yf
-        info = yf.Ticker(f"{symbol}.NS").info
-        pe = info.get("trailingPE")
-        mc = info.get("marketCap")
-        return (
-            symbol,
-            float(pe) if pe is not None else None,
-            int(mc)   if mc is not None else None,
-        )
-    except Exception:
-        return symbol, None, None
+    """
+    Fetch PE and Market Cap using Yahoo Finance.
+    NSE is primary; BSE is fallback.
+    """
+
+    import yfinance as yf
+
+    symbol = str(symbol).strip().upper()
+
+    pe = None
+    mc = None
+
+    for suffix in [".NS", ".BO"]:
+        try:
+            ticker = yf.Ticker(f"{symbol}{suffix}")
+            info = ticker.get_info()
+
+            if not isinstance(info, dict):
+                continue
+
+            # Fetch PE
+            if pe is None:
+                value = info.get("trailingPE")
+                if value is not None:
+                    value = float(value)
+                    if pd.notna(value) and value > 0:
+                        pe = value
+
+            # Fetch Market Cap
+            if mc is None:
+                value = info.get("marketCap")
+                if value is not None:
+                    value = float(value)
+                    if pd.notna(value) and value > 0:
+                        mc = int(value)
+
+            if pe is not None and mc is not None:
+                break
+
+        except Exception as e:
+            print(f"[YFINANCE] {symbol}{suffix}: {e}")
+
+    return symbol, pe, mc
 
 
-def _fetch_fundamentals_parallel(symbols: list, timeout: float = 10.0) -> dict:
-    """
-    Fetch PE and market cap for all symbols in parallel via yfinance.
-    Returns {symbol: (pe_ratio, market_cap)} — values may be None on failure/timeout.
-    """
+def _fetch_fundamentals_parallel(symbols: list, timeout: float = 45.0) -> dict:
+
+    from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError
+
     results = {}
-    n = max(1, len(symbols))
-    with ThreadPoolExecutor(max_workers=min(n, 15)) as executor:
-        futures = {executor.submit(_fetch_one_fundamental, sym): sym for sym in symbols}
+
+    if not symbols:
+        return results
+
+    with ThreadPoolExecutor(max_workers=min(len(symbols), 5)) as executor:
+
+        futures = {
+            executor.submit(_fetch_one_fundamental, sym): sym
+            for sym in symbols
+        }
+
         try:
             for future in as_completed(futures, timeout=timeout):
+                sym = futures[future]
+
                 try:
-                    sym, pe, mc = future.result()
+                    _, pe, mc = future.result()
                     results[sym] = (pe, mc)
-                except Exception:
-                    results[futures[future]] = (None, None)
-        except FuturesTimeout:
-            pass
+
+                    print(
+                        f"[FUNDAMENTALS] {sym} | "
+                        f"PE: {pe} | Market Cap: {mc}"
+                    )
+
+                except Exception as e:
+                    print(f"[FUNDAMENTALS] {sym} failed: {e}")
+                    results[sym] = (None, None)
+
+        except TimeoutError:
+            print("[FUNDAMENTALS] Fetch timeout reached.")
+
     for sym in symbols:
         results.setdefault(sym, (None, None))
+
     return results
 
 
